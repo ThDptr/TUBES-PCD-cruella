@@ -2,10 +2,10 @@ import cv2
 import numpy as np
 from pathlib import Path
 
-# Threshold optimal hasil kalibrasi Tuning Set
-BEST_T_RINGAN = 0.5000
-BEST_T_BERAT = 33.5000
-DEFAULT_MIN_AREA = 15
+# Threshold default terkalibrasi (selaras dengan filter mask_hijau_sehat)
+BEST_T_RINGAN = 2.5000
+BEST_T_BERAT = 9.0000
+DEFAULT_MIN_AREA = 35
 
 LABEL_TAMPIL = {
     "sehat": "Sehat",
@@ -14,6 +14,17 @@ LABEL_TAMPIL = {
 }
 
 EKSTENSI_CITRA = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def pastikan_bgr_3channel(img):
+    """Memastikan citra input selalu 3-channel BGR uint8 (menangani Grayscale & BGRA)."""
+    if img is None:
+        return None
+    if img.ndim == 2:
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    if img.shape[2] == 4:
+        return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    return img
 
 
 def indeks_dataset_primer(
@@ -28,7 +39,6 @@ def indeks_dataset_primer(
     dir_citra = base_dir / folder_citra
     dir_labeled = base_dir / folder_labeled
 
-    # Petakan stem nama file -> (kelas_gt, path_mask)
     peta_gt = {}
     if dir_labeled.exists() and dir_labeled.is_dir():
         for kelas_key in ["sehat", "gejala_ringan", "sakit_berat"]:
@@ -63,16 +73,16 @@ def ekstrak_mask_roboflow(mask_bgr, ukuran=(512, 512)):
     - mask_gt_gejala (biner 0/255 area poligon gejala kuning/merah)
     - vis_gt_resized (citra masker Roboflow 512x512 BGR untuk visualisasi)
     """
+    mask_bgr = pastikan_bgr_3channel(mask_bgr)
     gt_resized = cv2.resize(mask_bgr, ukuran, interpolation=cv2.INTER_NEAREST)
     b, g, r = cv2.split(gt_resized)
 
-    # 1. Seluruh objek daun pada ground truth (bukan latar belakang gelap ~18,18,18)
+    # 1. Seluruh objek daun pada ground truth (memisahkan dari latar gelap ~18,18,18)
     mask_gt_leaf = ((r > 40) | (g > 40) | (b > 40)).astype(np.uint8) * 255
 
-    # 2. Area gejala beranotasi kuning (R tinggi, G tinggi, B rendah)
-    #    atau merah (R tinggi, G rendah, B rendah)
-    is_kuning = (r > 130) & (g > 130) & (b < 110)
-    is_merah = (r > 130) & (g < 110) & (b < 110)
+    # 2. Area gejala beranotasi kuning/oranye atau merah pada Roboflow
+    is_kuning = (r > 125) & (g > 115) & (b < 115)
+    is_merah = (r > 125) & (g < 115) & (b < 115)
     mask_gt_gejala = (is_kuning | is_merah).astype(np.uint8) * 255
 
     return mask_gt_leaf, mask_gt_gejala, gt_resized
@@ -110,6 +120,8 @@ def analisis_daun_mangga(
     Pipeline lengkap Pengolahan Citra Digital untuk deteksi, klasifikasi,
     dan validasi kuantitatif (IoU & Dice vs Ground Truth Roboflow).
     """
+    img_bgr = pastikan_bgr_3channel(img_bgr)
+
     # =========================================================================
     # TAHAP 1: STANDARISASI UKURAN & PRA-PEMROSESAN (CIELAB CLAHE + BLUR)
     # =========================================================================
@@ -161,15 +173,19 @@ def analisis_daun_mangga(
     # =========================================================================
     # TAHAP 4: SEGMENTASI GEJALA PENYAKIT DI DALAM AREA DAUN
     # =========================================================================
+    # Mengecualikan jaringan hijau sehat (termasuk hijau tua berklorofil tinggi)
     mask_hijau_sehat_raw = ((h >= 33) & (h <= 88) & (s >= 45) & (v >= 32)).astype(np.uint8) * 255
     mask_hijau_sehat = cv2.bitwise_and(mask_hijau_sehat_raw, mask_leaf_final)
 
+    # 4a. Klorosis (menguning)
     mask_klorosis_raw = ((h >= 14) & (h <= 31) & (s >= 50) & (v >= 70)).astype(np.uint8) * 255
     mask_klorosis = cv2.bitwise_and(mask_klorosis_raw, mask_leaf_final)
 
-    mask_cokelat_raw = ((h <= 20) & (s >= 45) & (v >= 25) & (v <= 160)).astype(np.uint8) * 255
+    # 4b. Nekrosis Cokelat / Kemerahan (mencakup ujung spektrum merah H >= 165)
+    mask_cokelat_raw = (((h <= 20) | (h >= 165)) & (s >= 45) & (v >= 25) & (v <= 165)).astype(np.uint8) * 255
     mask_cokelat = cv2.bitwise_and(mask_cokelat_raw, mask_leaf_final)
 
+    # 4c. Nekrosis Hitam / Gelap (non-hijau sehat)
     mask_hitam_raw = ((v < 60) & (mask_hijau_sehat_raw == 0)).astype(np.uint8) * 255
     mask_hitam = cv2.bitwise_and(mask_hitam_raw, mask_leaf_final)
 
@@ -251,7 +267,6 @@ def analisis_daun_mangga(
     else:
         kelas = "sakit_berat"
 
-    # Visualisasi kontur & overlay
     vis_kontur = img_resized.copy()
     kontur_daun_vis, _ = cv2.findContours(mask_leaf_final, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     kontur_gejala_vis, _ = cv2.findContours(mask_gejala_final, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -269,7 +284,6 @@ def analisis_daun_mangga(
     else:
         mean_h = mean_s = mean_v = 0.0
 
-    # Validasi vs Ground Truth Roboflow (jika tersedia)
     validasi_gt = None
     if gt_mask_bgr is not None:
         mask_gt_leaf, mask_gt_gejala, vis_gt_resized = ekstrak_mask_roboflow(gt_mask_bgr, (512, 512))
@@ -280,7 +294,6 @@ def analisis_daun_mangga(
         luas_gt_gejala = int(np.sum(mask_gt_gejala > 0))
         rasio_gt = (luas_gt_gejala / luas_gt_leaf * 100.0) if luas_gt_leaf > 0 else 0.0
 
-        # Peta komparasi segmentasi daun: Hijau = True Positive, Biru = False Positive, Merah = False Negative
         vis_diff_daun = np.zeros_like(img_resized)
         tp = (mask_leaf_final > 0) & (mask_gt_leaf > 0)
         fp = (mask_leaf_final > 0) & (mask_gt_leaf == 0)
@@ -362,3 +375,58 @@ def analisis_daun_mangga(
         # Validasi Ground Truth Roboflow
         "validasi_gt": validasi_gt
     }
+
+
+def kalibrasi_otomatis_dataset(
+    folder_citra="Dataset_Final",
+    folder_labeled="Dataset_primer_labeled",
+    min_lesion_area=DEFAULT_MIN_AREA
+):
+    """
+    Mencari pasangan ambang (t_ringan, t_berat) dengan Macro-F1 terbaik
+    pada dataset primer yang memiliki label Ground Truth.
+    """
+    daftar = indeks_dataset_primer(folder_citra, folder_labeled)
+    sampel = []
+    for item in daftar:
+        if item["kelas_gt"] is None:
+            continue
+        im = cv2.imread(item["path_citra"])
+        if im is None:
+            continue
+        res = analisis_daun_mangga(im, min_lesion_area=min_lesion_area)
+        sampel.append((res["rasio_kerusakan"], item["kelas_gt"]))
+
+    if not sampel:
+        return BEST_T_RINGAN, BEST_T_BERAT, 0.0
+
+    kandidat_r = np.arange(0.5, 8.5, 0.25)
+    kandidat_b = np.arange(4.0, 25.0, 0.5)
+    kelas_list = ["sehat", "gejala_ringan", "sakit_berat"]
+
+    best_f1 = -1.0
+    best_pair = (BEST_T_RINGAN, BEST_T_BERAT)
+
+    for tr in kandidat_r:
+        for tb in kandidat_b:
+            if tb <= tr + 1.0:
+                continue
+            f1_per_kelas = []
+            for k in kelas_list:
+                tp = fp = fn = 0
+                for rasio, gt in sampel:
+                    pred = "sehat" if rasio < tr else ("gejala_ringan" if rasio < tb else "sakit_berat")
+                    if pred == k and gt == k:
+                        tp += 1
+                    elif pred == k and gt != k:
+                        fp += 1
+                    elif pred != k and gt == k:
+                        fn += 1
+                denom = 2 * tp + fp + fn
+                f1_per_kelas.append((2.0 * tp / denom) if denom > 0 else 0.0)
+            macro_f1 = float(np.mean(f1_per_kelas))
+            if macro_f1 > best_f1:
+                best_f1 = macro_f1
+                best_pair = (round(float(tr), 4), round(float(tb), 4))
+
+    return best_pair[0], best_pair[1], round(best_f1, 4)
