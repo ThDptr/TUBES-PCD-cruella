@@ -1,432 +1,413 @@
+"""
+pipeline.py - Pipeline PCD klasik deteksi kondisi daun mangga (Kelompok Cruella)
+
+Tahapan (sesuai laporan):
+1. Pra-pemrosesan : resize, CLAHE pada kanal L (CIELAB) untuk isolasi daun, Gaussian Blur
+2. Segmentasi HSV & CIELAB : mask daun vs kertas HVS putih, lalu piksel gejala
+   (kuning/klorosis, cokelat/gelap/embun jelaga, bercak putih, & Top-Hat/Black-Hat)
+3. Morphological filtering : closing + opening (kernel elips) & Zona Sebaran Morfologi
+4. Region labeling : connected components 8-konektivitas (daun terbesar, filter tulang daun & bercak kecil)
+5. Klasifikasi rule-based : Zona Sebaran Morfologi & Rasio Nekrosis -> sehat / gejala_ringan / sakit_berat
+"""
+import os
+import time
+from dataclasses import dataclass, asdict
+
 import cv2
 import numpy as np
-from pathlib import Path
 
-# Threshold default terkalibrasi (selaras dengan filter mask_hijau_sehat)
-BEST_T_RINGAN = 2.5000
-BEST_T_BERAT = 9.0000
-DEFAULT_MIN_AREA = 35
+KELAS_URUTAN = ["sehat", "gejala_ringan", "sakit_berat"]
+LABEL_TAMPIL = {"sehat": "Sehat", "gejala_ringan": "Gejala Ringan", "sakit_berat": "Sakit Berat"}
 
-LABEL_TAMPIL = {
-    "sehat": "Sehat",
-    "gejala_ringan": "Gejala Ringan",
-    "sakit_berat": "Sakit Berat"
-}
-
-EKSTENSI_CITRA = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+# Batas default terkalibrasi pada Zona Sebaran Morfologi (%)
+T_RINGAN_DEFAULT = 12.0
+T_BERAT_DEFAULT = 28.0
+T_NEKROSIS_BERAT = 8.0
 
 
-def pastikan_bgr_3channel(img):
-    """Memastikan citra input selalu 3-channel BGR uint8 (menangani Grayscale & BGRA)."""
-    if img is None:
-        return None
-    if img.ndim == 2:
-        return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-    if img.shape[2] == 4:
-        return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
-    return img
+@dataclass
+class Opsi:
+    """Seluruh opsi pipeline. Toggle dipakai untuk demo studi ablasi di aplikasi."""
+    ruang_warna: str = "HSV"          # "HSV" (usulan) | "RGB" (baseline pembanding)
+    mode_gejala: str = "adaptif"      # "adaptif" (relatif terhadap daun, bebas distorsi CLAHE) | "tetap" (notebook)
+    gunakan_clahe: bool = True
+    gunakan_morfologi: bool = True
+    gunakan_region: bool = True
+    min_area_lesi: int = 8            # piksel pada skala 512
+    deteksi_putih: bool = True        # bintik putih/jamur tepung (adaptif terhadap S_p75 daun)
+    t_ringan: float = T_RINGAN_DEFAULT
+    t_berat: float = T_BERAT_DEFAULT
+    sisi_kerja: int = 512             # sisi terpanjang saat resize
+
+    def dict(self):
+        return asdict(self)
 
 
-def indeks_dataset_primer(
-    folder_citra="Dataset_Final",
-    folder_labeled="Dataset_primer_labeled"
-):
-    """
-    Memindai Dataset_Final (daun_001..daun_060) dan mencocokkannya dengan
-    masker ground truth di Dataset_primer_labeled/{sehat, gejala_ringan, sakit_berat}.
-    """
-    base_dir = Path(__file__).resolve().parent
-    dir_citra = base_dir / folder_citra
-    dir_labeled = base_dir / folder_labeled
-
-    peta_gt = {}
-    if dir_labeled.exists() and dir_labeled.is_dir():
-        for kelas_key in ["sehat", "gejala_ringan", "sakit_berat"]:
-            sub_dir = dir_labeled / kelas_key
-            if sub_dir.exists() and sub_dir.is_dir():
-                for fp in sorted(sub_dir.iterdir()):
-                    if fp.is_file() and fp.suffix.lower() in EKSTENSI_CITRA:
-                        peta_gt[fp.stem.lower()] = (kelas_key, str(fp))
-
-    daftar = []
-    if dir_citra.exists() and dir_citra.is_dir():
-        for fp in sorted(dir_citra.iterdir()):
-            if fp.is_file() and fp.suffix.lower() in EKSTENSI_CITRA:
-                stem_key = fp.stem.lower()
-                kelas_gt, path_gt = peta_gt.get(stem_key, (None, None))
-                daftar.append({
-                    "id": fp.stem,
-                    "nama": fp.name,
-                    "path_citra": str(fp),
-                    "kelas_gt": kelas_gt,
-                    "label_gt": LABEL_TAMPIL.get(kelas_gt, "Tidak Diketahui"),
-                    "path_gt": path_gt
-                })
-    return daftar
+# --------------------------------------------------------------------------- util
+def _elips(k):
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
 
 
-def ekstrak_mask_roboflow(mask_bgr, ukuran=(512, 512)):
-    """
-    Mengonversi citra masker poligon Roboflow (latar gelap ~RGB(18,18,18),
-    daun hijau, gejala ringan kuning, gejala berat merah) menjadi:
-    - mask_gt_leaf (biner 0/255 seluruh objek daun)
-    - mask_gt_gejala (biner 0/255 area poligon gejala kuning/merah)
-    - vis_gt_resized (citra masker Roboflow 512x512 BGR untuk visualisasi)
-    """
-    mask_bgr = pastikan_bgr_3channel(mask_bgr)
-    gt_resized = cv2.resize(mask_bgr, ukuran, interpolation=cv2.INTER_NEAREST)
-    b, g, r = cv2.split(gt_resized)
-
-    # 1. Seluruh objek daun pada ground truth (memisahkan dari latar gelap ~18,18,18)
-    mask_gt_leaf = ((r > 40) | (g > 40) | (b > 40)).astype(np.uint8) * 255
-
-    # 2. Area gejala beranotasi kuning/oranye atau merah pada Roboflow
-    is_kuning = (r > 125) & (g > 115) & (b < 115)
-    is_merah = (r > 125) & (g < 115) & (b < 115)
-    mask_gt_gejala = (is_kuning | is_merah).astype(np.uint8) * 255
-
-    return mask_gt_leaf, mask_gt_gejala, gt_resized
+def terapkan_clahe(img_bgr):
+    """CLAHE pada kanal L (CIELAB) - meratakan pencahayaan tanpa mengubah hue."""
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+    l = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l)
+    return cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2BGR)
 
 
-def hitung_iou_dice(mask_pred, mask_gt):
-    """
-    Menghitung Intersection over Union (IoU) dan Dice Coefficient antara dua mask biner.
-    Jika keduanya kosong (misal daun sehat tanpa bercak), mengembalikan nilai sempurna 1.0.
-    """
-    pred_bool = mask_pred > 0
-    gt_bool = mask_gt > 0
-
-    inter = int(np.logical_and(pred_bool, gt_bool).sum())
-    union = int(np.logical_or(pred_bool, gt_bool).sum())
-    total_px = int(pred_bool.sum() + gt_bool.sum())
-
-    if union == 0:
-        return 1.0, 1.0
-
-    iou = inter / union
-    dice = (2.0 * inter) / total_px if total_px > 0 else 1.0
-    return round(float(iou), 4), round(float(dice), 4)
-
-
-def analisis_daun_mangga(
-    img_bgr,
-    t_ringan=BEST_T_RINGAN,
-    t_berat=BEST_T_BERAT,
-    min_lesion_area=DEFAULT_MIN_AREA,
-    gt_mask_bgr=None,
-    kelas_gt=None
-):
-    """
-    Pipeline lengkap Pengolahan Citra Digital untuk deteksi, klasifikasi,
-    dan validasi kuantitatif (IoU & Dice vs Ground Truth Roboflow).
-    """
-    img_bgr = pastikan_bgr_3channel(img_bgr)
-
-    # =========================================================================
-    # TAHAP 1: STANDARISASI UKURAN & PRA-PEMROSESAN (CIELAB CLAHE + BLUR)
-    # =========================================================================
-    img_resized = cv2.resize(img_bgr, (512, 512), interpolation=cv2.INTER_AREA)
-
-    lab = cv2.cvtColor(img_resized, cv2.COLOR_BGR2LAB)
-    l_before, a, b = cv2.split(lab)
-
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    l_after = clahe.apply(l_before)
-
-    img_clahe = cv2.cvtColor(cv2.merge([l_after, a, b]), cv2.COLOR_LAB2BGR)
-    img_blur = cv2.GaussianBlur(img_clahe, (5, 5), 0)
-
-    # =========================================================================
-    # TAHAP 2: KONVERSI RUANG WARNA HSV & DEKOMPOSISI KANAL
-    # =========================================================================
-    hsv = cv2.cvtColor(img_blur, cv2.COLOR_BGR2HSV)
-    h, s, v = cv2.split(hsv)
-
-    hsv_hue_pure = np.stack([h, np.full_like(h, 255), np.full_like(h, 255)], axis=-1)
-    vis_hue_spektrum = cv2.cvtColor(hsv_hue_pure, cv2.COLOR_HSV2BGR)
-
-    # =========================================================================
-    # TAHAP 3: SEGMENTASI DAUN (THRESHOLDING AWAL -> MORFOLOGI -> CCA)
-    # =========================================================================
-    mask_leaf_raw = ((s >= 38) | ((v < 65) & (s >= 15))).astype(np.uint8) * 255
-
-    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-
-    mask_leaf_close = cv2.morphologyEx(mask_leaf_raw, cv2.MORPH_CLOSE, k_close)
-    mask_leaf_open = cv2.morphologyEx(mask_leaf_close, cv2.MORPH_OPEN, k_open)
-
-    num_l, labels_l, stats_l, _ = cv2.connectedComponentsWithStats(
-        mask_leaf_open, connectivity=8
+def _resize(img_bgr, sisi, ukuran_tetap=None):
+    if ukuran_tetap is not None:
+        return cv2.resize(img_bgr, ukuran_tetap, interpolation=cv2.INTER_AREA)
+    h, w = img_bgr.shape[:2]
+    skala = sisi / max(h, w)
+    if abs(skala - 1.0) < 1e-3:
+        return img_bgr.copy()
+    interp = cv2.INTER_AREA if skala < 1 else cv2.INTER_CUBIC
+    return cv2.resize(
+        img_bgr,
+        (max(1, int(round(w * skala))), max(1, int(round(h * skala)))),
+        interpolation=interp,
     )
-    total_komponen_daun_raw = max(0, num_l - 1)
 
-    mask_leaf_final = np.zeros_like(mask_leaf_open)
-    if num_l > 1:
-        largest_id = 1 + int(np.argmax(stats_l[1:, cv2.CC_STAT_AREA]))
-        mask_leaf_final[labels_l == largest_id] = 255
-        contours_leaf, _ = cv2.findContours(
-            mask_leaf_final, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+
+def _komponen_terbesar(mask):
+    """Region labeling: pertahankan komponen terhubung terbesar lalu isi rongga interior."""
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    out = np.zeros_like(mask)
+    if n > 1:
+        idx = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        out[lab == idx] = 255
+        cnts, _ = cv2.findContours(out, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(out, cnts, -1, 255, thickness=cv2.FILLED)
+    return out, n - 1
+
+
+def _peta_region(labels, regions):
+    vis = np.zeros(labels.shape + (3,), np.uint8)
+    n = len(regions)
+    if n == 0:
+        return vis
+    h_img, w_img = labels.shape
+    rng = np.random.default_rng(123)
+    pal = rng.integers(80, 255, size=(n + 1, 3), dtype=np.uint8)
+    for r in regions:
+        rid = r["id"]
+        vis[labels == rid] = pal[rid]
+    for r in regions:
+        rid = r["id"]
+        x, y, w, h = r["x"], r["y"], r["lebar"], r["tinggi"]
+        cv2.rectangle(vis, (x, y), (x + w, y + h), (220, 220, 220), 1)
+        tx = min(max(x, 2), max(2, w_img - 32))
+        ty = y - 4 if y >= 14 else min(h_img - 4, y + h + 12)
+        cv2.putText(
+            vis,
+            f"#{rid}",
+            (tx, ty),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (255, 255, 0),
+            1,
+            cv2.LINE_AA,
         )
-        cv2.drawContours(mask_leaf_final, contours_leaf, -1, 255, thickness=cv2.FILLED)
+    return vis
 
-    # =========================================================================
-    # TAHAP 4: SEGMENTASI GEJALA PENYAKIT DI DALAM AREA DAUN
-    # =========================================================================
-    # Mengecualikan jaringan hijau sehat (termasuk hijau tua berklorofil tinggi)
-    mask_hijau_sehat_raw = ((h >= 33) & (h <= 88) & (s >= 45) & (v >= 32)).astype(np.uint8) * 255
-    mask_hijau_sehat = cv2.bitwise_and(mask_hijau_sehat_raw, mask_leaf_final)
 
-    # 4a. Klorosis (menguning)
-    mask_klorosis_raw = ((h >= 14) & (h <= 31) & (s >= 50) & (v >= 70)).astype(np.uint8) * 255
-    mask_klorosis = cv2.bitwise_and(mask_klorosis_raw, mask_leaf_final)
+# --------------------------------------------------------------------------- segmentasi daun
+def _mask_daun(blur_bgr, opsi):
+    if opsi.ruang_warna == "HSV":
+        hsv = cv2.cvtColor(blur_bgr, cv2.COLOR_BGR2HSV)
+        _, s, v = cv2.split(hsv)
+        return (((s >= 38) | ((v < 65) & (s >= 15))).astype(np.uint8)) * 255
+    b, g, r = cv2.split(blur_bgr)
+    return ((~((r > 185) & (g > 185) & (b > 185))).astype(np.uint8)) * 255
 
-    # 4b. Nekrosis Cokelat / Kemerahan (mencakup ujung spektrum merah H >= 165)
-    mask_cokelat_raw = (((h <= 20) | (h >= 165)) & (s >= 45) & (v >= 25) & (v <= 165)).astype(np.uint8) * 255
-    mask_cokelat = cv2.bitwise_and(mask_cokelat_raw, mask_leaf_final)
 
-    # 4c. Nekrosis Hitam / Gelap (non-hijau sehat)
-    mask_hitam_raw = ((v < 60) & (mask_hijau_sehat_raw == 0)).astype(np.uint8) * 255
-    mask_hitam = cv2.bitwise_and(mask_hitam_raw, mask_leaf_final)
+# --------------------------------------------------------------------------- segmentasi gejala
+def _gejala_hsv(blur_bgr, leaf_in, opsi):
+    """
+    Segmentasi gejala pada citra blur ringan (tanpa distorsi CLAHE pada mode adaptif),
+    menggabungkan HSV, CIELAB Top-Hat a*, Black-Hat V, Excess Green, & filter bentuk CCA.
+    """
+    hsv = cv2.cvtColor(blur_bgr, cv2.COLOR_BGR2HSV)
+    h, s, v = cv2.split(hsv)
+    leaf_bool = leaf_in > 0
 
-    mask_nekrosis = cv2.bitwise_or(mask_cokelat, mask_hitam)
-    mask_gejala_raw = cv2.bitwise_or(mask_klorosis, mask_nekrosis)
-    mask_gejala_open = cv2.morphologyEx(mask_gejala_raw, cv2.MORPH_OPEN, k_open)
+    if opsi.mode_gejala == "tetap":
+        kuning = (h >= 14) & (h <= 31) & (s >= 50) & (v >= 70)
+        cokelat = (h <= 20) & (s >= 45) & (v >= 25) & (v <= 160)
+        gelap = v < 60
+        putih = np.zeros_like(leaf_bool, dtype=bool)
+        spot = np.zeros_like(leaf_bool, dtype=bool)
+        ref = {"h_ref": None, "v_ref": None}
+    else:
+        lab = cv2.cvtColor(blur_bgr, cv2.COLOR_BGR2LAB)
+        _, a_ch, _ = cv2.split(lab)
+        b_bgr, g_bgr, r_bgr = cv2.split(blur_bgr.astype(np.int16))
+        exg = 2 * g_bgr - r_bgr - b_bgr
 
-    # =========================================================================
-    # TAHAP 5: REGION LABELING (CCA) GEJALA BERCAK & VISUALISASI
-    # =========================================================================
-    num_g, labels_g, stats_g, centroids_g = cv2.connectedComponentsWithStats(
-        mask_gejala_open, connectivity=8
-    )
-    total_bercak_raw = max(0, num_g - 1)
+        if leaf_bool.any():
+            v_p75 = float(np.percentile(v[leaf_bool], 75))
+            s_p75 = float(np.percentile(s[leaf_bool], 75))
+            h_med = float(np.median(h[leaf_bool]))
+        else:
+            v_p75, s_p75, h_med = 60.0, 200.0, 36.0
 
-    mask_gejala_final = np.zeros_like(mask_gejala_open)
-    vis_cca_gejala = np.zeros_like(img_resized)
-    detail_region = []
+        # 1. Klorosis kuning (menghindari hijau zaitun sehat dengan h_med & kanal a*)
+        kuning = (
+            (((h >= 19) & (h <= 20)) | ((h >= 21) & (h <= 26) & (h < h_med - 6.0)))
+            & (s >= 60)
+            & (v >= 65)
+            & (a_ch >= 118)
+        )
+        # 2. Nekrosis cokelat / kering
+        cokelat = ((h <= 18) | (h >= 165)) & (s >= 35) & (v >= 15) & (v <= 215)
+        # 3. Embun jelaga / nekrosis hitam adaptif
+        gelap = (
+            (v < 14)
+            | ((v < 38) & (s < 155) & (exg < 18))
+            | ((v < min(42.0, 0.60 * v_p75)) & (s < min(145.0, 0.72 * s_p75)))
+        )
+        # 4. Bercak putih / embun tepung relatif terhadap saturasi daun
+        if opsi.deteksi_putih:
+            putih = (s < min(105.0, 0.48 * s_p75)) & (v > 65)
+        else:
+            putih = np.zeros_like(leaf_bool, dtype=bool)
 
-    rng = np.random.default_rng(42)
-    palet_warna = rng.integers(60, 255, size=(max(num_g + 1, 2), 3), dtype=np.uint8)
+        # 5. Bercak lokal kontras tinggi (Top-Hat a* & Black-Hat V), tersaring tulang daun
+        tophat_a = cv2.morphologyEx(a_ch, cv2.MORPH_TOPHAT, _elips(21))
+        blackhat_v = cv2.morphologyEx(v, cv2.MORPH_BLACKHAT, _elips(15))
+        spot_raw = (((tophat_a >= 7) & (a_ch >= 119)) | ((blackhat_v >= 25) & (v < 48))) & leaf_bool
 
-    luas_daun = int(np.sum(mask_leaf_final > 0))
-    jumlah_bercak = 0
+        if opsi.gunakan_region:
+            num_s, labels_s, stats_s, _ = cv2.connectedComponentsWithStats(
+                spot_raw.astype(np.uint8) * 255, connectivity=8
+            )
+            spot = np.zeros_like(leaf_bool, dtype=bool)
+            for cid in range(1, num_s):
+                area_s = int(stats_s[cid, cv2.CC_STAT_AREA])
+                w_s = int(stats_s[cid, cv2.CC_STAT_WIDTH])
+                h_s = int(stats_s[cid, cv2.CC_STAT_HEIGHT])
+                ar_s = max(w_s, h_s) / max(min(w_s, h_s), 1)
+                ext_s = area_s / max(w_s * h_s, 1)
+                if area_s >= 8 and not (ar_s > 3.5 and ext_s < 0.35):
+                    spot[labels_s == cid] = True
+        else:
+            spot = spot_raw
 
-    for cid in range(1, num_g):
-        area = int(stats_g[cid, cv2.CC_STAT_AREA])
-        if area >= min_lesion_area:
-            jumlah_bercak += 1
-            mask_gejala_final[labels_g == cid] = 255
+        ref = {"h_ref": h_med, "v_ref": v_p75}
 
-            warna = palet_warna[cid].tolist()
-            vis_cca_gejala[labels_g == cid] = warna
+    kuning_m = (kuning & leaf_bool).astype(np.uint8) * 255
+    nekrosis_m = ((cokelat | gelap | putih | spot) & leaf_bool).astype(np.uint8) * 255
+    nekrosis_murni_m = ((cokelat | gelap) & leaf_bool).astype(np.uint8) * 255
+    return kuning_m, nekrosis_m, nekrosis_murni_m, ref
 
-            x = int(stats_g[cid, cv2.CC_STAT_LEFT])
-            y = int(stats_g[cid, cv2.CC_STAT_TOP])
-            w = int(stats_g[cid, cv2.CC_STAT_WIDTH])
-            h_box = int(stats_g[cid, cv2.CC_STAT_HEIGHT])
-            cx, cy = centroids_g[cid]
 
-            cv2.rectangle(vis_cca_gejala, (x, y), (x + w, y + h_box), (255, 255, 255), 1)
-            cv2.putText(
-                vis_cca_gejala,
-                f"#{jumlah_bercak}",
-                (x, max(12, y - 3)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.38,
-                (0, 255, 255),
-                1,
-                cv2.LINE_AA
+def _gejala_rgb(blur_bgr, leaf_in):
+    """Baseline: aturan RGB sederhana (tanpa HSV)."""
+    b, g, r = [c.astype(np.int16) for c in cv2.split(blur_bgr)]
+    leaf = leaf_in > 0
+    kuning = ((r - g) > 8) & ((r - b) > 40) & leaf & (g > 90)
+    nekrosis = (((r - g) > 15) & ~kuning | ((r < 75) & (g < 75) & (b < 75))) & leaf
+    k_u8 = kuning.astype(np.uint8) * 255
+    n_u8 = nekrosis.astype(np.uint8) * 255
+    return k_u8, n_u8, n_u8, {"h_ref": None, "v_ref": None}
+
+
+# --------------------------------------------------------------------------- pipeline utama
+def analisis_daun(img_bgr, opsi: Opsi = None, ukuran_tetap=None):
+    """Jalankan pipeline end-to-end pada satu citra BGR. Mengembalikan dict hasil + citra tiap tahap (RGB)."""
+    opsi = opsi or Opsi()
+    t0 = time.perf_counter()
+
+    img = _resize(img_bgr, opsi.sisi_kerja, ukuran_tetap)
+    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+    # 1. Pra-pemrosesan untuk isolasi daun
+    proc = terapkan_clahe(img) if opsi.gunakan_clahe else img.copy()
+    blur_daun = cv2.GaussianBlur(proc, (5, 5), 0)
+
+    # 2. Segmentasi daun
+    daun_raw = _mask_daun(blur_daun, opsi)
+
+    # 3. Morfologi pada mask daun
+    if opsi.gunakan_morfologi:
+        daun_m = cv2.morphologyEx(daun_raw, cv2.MORPH_CLOSE, _elips(7))
+        daun_m = cv2.morphologyEx(daun_m, cv2.MORPH_OPEN, _elips(3))
+    else:
+        daun_m = daun_raw.copy()
+
+    # 4. Region labeling daun (komponen terbesar = daun)
+    if opsi.gunakan_region:
+        daun, n_blob = _komponen_terbesar(daun_m)
+    else:
+        daun, n_blob = daun_m.copy(), int(cv2.connectedComponents(daun_m, connectivity=8)[0] - 1)
+
+    interior = cv2.erode(daun, _elips(5)) if opsi.gunakan_morfologi else daun.copy()
+
+    # 5. Segmentasi gejala di dalam daun (pada citra asli blur 3x3 jika mode adaptif)
+    blur_gejala = cv2.GaussianBlur(img, (3, 3), 0) if opsi.mode_gejala == "adaptif" else blur_daun
+    if opsi.ruang_warna == "HSV":
+        kuning, nekrosis, nekrosis_murni, ref = _gejala_hsv(blur_gejala, interior, opsi)
+    else:
+        kuning, nekrosis, nekrosis_murni, ref = _gejala_rgb(blur_gejala, interior)
+
+    gejala_raw = cv2.bitwise_or(kuning, nekrosis)
+    gejala = gejala_raw.copy()
+    if opsi.gunakan_morfologi:
+        if opsi.mode_gejala == "adaptif":
+            gejala = cv2.morphologyEx(gejala, cv2.MORPH_CLOSE, _elips(3))
+        else:
+            gejala = cv2.morphologyEx(gejala, cv2.MORPH_OPEN, _elips(3))
+            gejala = cv2.morphologyEx(gejala, cv2.MORPH_CLOSE, _elips(5))
+
+    # 6. Region labeling gejala + filter bercak kecil
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(gejala, connectivity=8)
+    min_area = opsi.min_area_lesi if opsi.gunakan_region else 1
+    gejala_final = np.zeros_like(gejala)
+    labels_valid = np.zeros_like(labels)
+    regions, rid = [], 0
+    for i in range(1, n):
+        a = int(stats[i, cv2.CC_STAT_AREA])
+        if a >= min_area:
+            rid += 1
+            gejala_final[labels == i] = 255
+            labels_valid[labels == i] = rid
+            regions.append(
+                {
+                    "id": rid,
+                    "luas_px": a,
+                    "x": int(stats[i, cv2.CC_STAT_LEFT]),
+                    "y": int(stats[i, cv2.CC_STAT_TOP]),
+                    "lebar": int(stats[i, cv2.CC_STAT_WIDTH]),
+                    "tinggi": int(stats[i, cv2.CC_STAT_HEIGHT]),
+                }
             )
 
-            detail_region.append({
-                "id_region": jumlah_bercak,
-                "luas_px": area,
-                "persen_daun": round((area / luas_daun * 100.0), 3) if luas_daun > 0 else 0.0,
-                "bbox": (x, y, w, h_box),
-                "centroid": (round(float(cx), 1), round(float(cy), 1))
-            })
+    luas_daun = int((daun > 0).sum())
+    luas_int = max(int((interior > 0).sum()), 1)
+    kuning_f = cv2.bitwise_and(kuning, gejala_final)
+    nekro_f = cv2.bitwise_and(nekrosis, gejala_final)
+    nekro_murni_f = cv2.bitwise_and(nekrosis_murni, gejala_final)
 
-    detail_region.sort(key=lambda item: item["luas_px"], reverse=True)
+    pct = lambda m: (float((m > 0).sum()) / luas_int * 100.0) if luas_daun else 0.0
+    rasio = pct(gejala_final)
+    rasio_nek_murni = pct(nekro_murni_f)
 
-    # =========================================================================
-    # TAHAP 6: KALKULASI METRIK, KLASIFIKASI, & VALIDASI GROUND TRUTH ROBOFLOW
-    # =========================================================================
-    luas_gejala = int(np.sum(mask_gejala_final > 0))
-    luas_klorosis = int(np.sum(cv2.bitwise_and(mask_klorosis, mask_gejala_final) > 0))
-    luas_nekrosis = int(np.sum(cv2.bitwise_and(mask_nekrosis, mask_gejala_final) > 0))
-    luas_sehat_px = max(0, luas_daun - luas_gejala)
-
-    rasio = (luas_gejala / luas_daun * 100.0) if luas_daun > 0 else 0.0
-    rasio_klorosis = (luas_klorosis / luas_daun * 100.0) if luas_daun > 0 else 0.0
-    rasio_nekrosis = (luas_nekrosis / luas_daun * 100.0) if luas_daun > 0 else 0.0
-
-    if rasio < t_ringan:
-        kelas = "sehat"
-    elif rasio < t_berat:
-        kelas = "gejala_ringan"
+    # Zona Sebaran Morfologi (Dilasi 15x15 di dalam interior daun)
+    if opsi.gunakan_morfologi and opsi.ruang_warna == "HSV" and opsi.mode_gejala == "adaptif":
+        mask_sebaran = cv2.bitwise_and(cv2.dilate(gejala_final, _elips(15)), interior)
+        rasio_sebaran = pct(mask_sebaran)
     else:
-        kelas = "sakit_berat"
+        mask_sebaran = gejala_final.copy()
+        rasio_sebaran = rasio
 
-    vis_kontur = img_resized.copy()
-    kontur_daun_vis, _ = cv2.findContours(mask_leaf_final, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    kontur_gejala_vis, _ = cv2.findContours(mask_gejala_final, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    cv2.drawContours(vis_kontur, kontur_daun_vis, -1, (0, 255, 0), 2)
-    cv2.drawContours(vis_kontur, kontur_gejala_vis, -1, (0, 0, 255), 2)
+    for r in regions:
+        r["persen_daun"] = round(r["luas_px"] / luas_int * 100.0, 3) if luas_daun else 0.0
 
-    overlay = img_resized.copy()
-    overlay[mask_gejala_final > 0] = [0, 0, 255]
-    blended = cv2.addWeighted(img_resized, 0.65, overlay, 0.35, 0)
-
-    if luas_daun > 0:
-        mean_h = float(np.mean(h[mask_leaf_final > 0]))
-        mean_s = float(np.mean(s[mask_leaf_final > 0]))
-        mean_v = float(np.mean(v[mask_leaf_final > 0]))
+    skor_klasifikasi = rasio_sebaran if (opsi.ruang_warna == "HSV" and opsi.mode_gejala == "adaptif") else rasio
+    if luas_daun == 0:
+        kelas = "tidak_terdeteksi"
     else:
-        mean_h = mean_s = mean_v = 0.0
+        kelas = klasifikasi(
+            skor_klasifikasi,
+            opsi.t_ringan,
+            opsi.t_berat,
+            rasio_nekrosis=rasio_nek_murni if (opsi.ruang_warna == "HSV" and opsi.mode_gejala == "adaptif") else 0.0,
+        )
 
-    validasi_gt = None
-    if gt_mask_bgr is not None:
-        mask_gt_leaf, mask_gt_gejala, vis_gt_resized = ekstrak_mask_roboflow(gt_mask_bgr, (512, 512))
-        iou_daun, dice_daun = hitung_iou_dice(mask_leaf_final, mask_gt_leaf)
-        iou_gejala, dice_gejala = hitung_iou_dice(mask_gejala_final, mask_gt_gejala)
-
-        luas_gt_leaf = int(np.sum(mask_gt_leaf > 0))
-        luas_gt_gejala = int(np.sum(mask_gt_gejala > 0))
-        rasio_gt = (luas_gt_gejala / luas_gt_leaf * 100.0) if luas_gt_leaf > 0 else 0.0
-
-        vis_diff_daun = np.zeros_like(img_resized)
-        tp = (mask_leaf_final > 0) & (mask_gt_leaf > 0)
-        fp = (mask_leaf_final > 0) & (mask_gt_leaf == 0)
-        fn = (mask_leaf_final == 0) & (mask_gt_leaf > 0)
-        vis_diff_daun[tp] = [0, 220, 0]     # Hijau (BGR) = Cocok (TP)
-        vis_diff_daun[fp] = [255, 140, 0]   # Biru (BGR)  = Over-segmentasi (FP)
-        vis_diff_daun[fn] = [0, 0, 255]     # Merah (BGR) = Under-segmentasi (FN)
-
-        validasi_gt = {
-            "kelas_gt": kelas_gt,
-            "label_gt": LABEL_TAMPIL.get(kelas_gt, "Tidak Diketahui"),
-            "cocok_kelas": (kelas == kelas_gt) if kelas_gt is not None else None,
-            "vis_gt_resized": vis_gt_resized,
-            "mask_gt_leaf": mask_gt_leaf,
-            "mask_gt_gejala": mask_gt_gejala,
-            "vis_diff_daun": vis_diff_daun,
-            "iou_daun": iou_daun,
-            "dice_daun": dice_daun,
-            "iou_gejala": iou_gejala,
-            "dice_gejala": dice_gejala,
-            "rasio_gt": round(rasio_gt, 2)
-        }
+    # Visualisasi
+    overlay = img_rgb.copy()
+    overlay[kuning_f > 0] = (255, 215, 0)
+    overlay[(nekro_f > 0) & (kuning_f == 0)] = (220, 38, 38)
+    overlay = cv2.addWeighted(img_rgb, 0.45, overlay, 0.55, 0)
+    cnts, _ = cv2.findContours(daun, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(overlay, cnts, -1, (0, 230, 118), 2)
 
     return {
-        # Output Utama
-        "img_resized": img_resized,
-        "mask_leaf": mask_leaf_final,
-        "mask_gejala": mask_gejala_final,
-        "overlay": blended,
-        "vis_kontur": vis_kontur,
-
-        # Tahap 1: CIELAB & Blur
-        "lab_l_before": l_before,
-        "lab_l_after": l_after,
-        "img_clahe": img_clahe,
-        "img_blur": img_blur,
-
-        # Tahap 2: HSV
-        "img_hsv": hsv,
-        "channel_h": h,
-        "vis_hue_spektrum": vis_hue_spektrum,
-        "channel_s": s,
-        "channel_v": v,
-
-        # Tahap 3: Segmentasi Daun
-        "mask_leaf_raw": mask_leaf_raw,
-        "mask_leaf_close": mask_leaf_close,
-        "mask_leaf_open": mask_leaf_open,
-
-        # Tahap 4: Segmentasi Gejala
-        "mask_hijau_sehat": mask_hijau_sehat,
-        "mask_klorosis": mask_klorosis,
-        "mask_nekrosis_cokelat": mask_cokelat,
-        "mask_nekrosis_hitam": mask_hitam,
-        "mask_nekrosis": mask_nekrosis,
-        "mask_gejala_raw": mask_gejala_raw,
-        "mask_gejala_open": mask_gejala_open,
-
-        # Tahap 5: CCA Visual & Detail
-        "vis_cca_gejala": vis_cca_gejala,
-        "detail_region": detail_region,
-
-        # Metrik & Klasifikasi
-        "luas_daun_px": luas_daun,
-        "luas_sehat_px": luas_sehat_px,
-        "luas_gejala_px": luas_gejala,
-        "luas_klorosis_px": luas_klorosis,
-        "luas_nekrosis_px": luas_nekrosis,
-        "rasio_kerusakan": rasio,
-        "rasio_klorosis": rasio_klorosis,
-        "rasio_nekrosis": rasio_nekrosis,
-        "jumlah_bercak": jumlah_bercak,
-        "total_bercak_raw": total_bercak_raw,
-        "total_komponen_daun_raw": total_komponen_daun_raw,
-        "mean_hsv_daun": {"H": round(mean_h, 2), "S": round(mean_s, 2), "V": round(mean_v, 2)},
         "kelas": kelas,
-        "label": LABEL_TAMPIL[kelas],
-
-        # Validasi Ground Truth Roboflow
-        "validasi_gt": validasi_gt
+        "label": LABEL_TAMPIL.get(kelas, "Daun tidak terdeteksi"),
+        "rasio_gejala": rasio,
+        "rasio_sebaran": rasio_sebaran,
+        "rasio_kuning": pct(kuning_f),
+        "rasio_nekrosis": rasio_nek_murni,
+        "luas_daun_px": luas_daun,
+        "luas_gejala_px": int((gejala_final > 0).sum()),
+        "jumlah_region": len(regions),
+        "regions": regions,
+        "blob_awal": n_blob,
+        "referensi": ref,
+        "waktu_ms": (time.perf_counter() - t0) * 1000.0,
+        "ukuran": img.shape[:2],
+        "tahap": {
+            "input": img_rgb,
+            "praproses": cv2.cvtColor(blur_daun, cv2.COLOR_BGR2RGB),
+            "mask_daun_mentah": daun_raw,
+            "mask_daun_morfologi": daun_m,
+            "mask_daun": daun,
+            "mask_kuning": kuning_f,
+            "mask_nekrosis": nekro_f,
+            "mask_gejala_mentah": gejala_raw,
+            "mask_gejala": gejala_final,
+            "mask_sebaran": mask_sebaran,
+            "peta_region": _peta_region(labels_valid, regions),
+            "overlay": overlay,
+        },
     }
 
 
-def kalibrasi_otomatis_dataset(
-    folder_citra="Dataset_Final",
-    folder_labeled="Dataset_primer_labeled",
-    min_lesion_area=DEFAULT_MIN_AREA
-):
-    """
-    Mencari pasangan ambang (t_ringan, t_berat) dengan Macro-F1 terbaik
-    pada dataset primer yang memiliki label Ground Truth.
-    """
-    daftar = indeks_dataset_primer(folder_citra, folder_labeled)
-    sampel = []
-    for item in daftar:
-        if item["kelas_gt"] is None:
+def klasifikasi(rasio, t_ringan=T_RINGAN_DEFAULT, t_berat=T_BERAT_DEFAULT, rasio_nekrosis=0.0):
+    if rasio < t_ringan:
+        return "sehat"
+    if rasio >= t_berat or rasio_nekrosis >= T_NEKROSIS_BERAT:
+        return "sakit_berat"
+    return "gejala_ringan"
+
+
+# --------------------------------------------------------------------------- evaluasi dataset
+COLOR_TO_CLASS = {(46, 204, 113): "sehat", (241, 196, 15): "gejala_ringan", (231, 76, 60): "sakit_berat"}
+
+
+def baca_gt_mask(path, ukuran=(512, 512)):
+    """Mask poligon Roboflow (latar RGB(18,18,18)) -> mask biner daun 0/255."""
+    bgr = cv2.imread(path)
+    if bgr is None:
+        raise ValueError(f"Gagal membaca mask: {path}")
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    if (rgb.shape[1], rgb.shape[0]) != tuple(ukuran):
+        rgb = cv2.resize(rgb, ukuran, interpolation=cv2.INTER_NEAREST)
+    return (np.any(rgb != [18, 18, 18], axis=-1).astype(np.uint8)) * 255
+
+
+def muat_dataset(img_dir, mask_root):
+    """Pasangkan foto (Dataset_Final/daun_xxx.jpg) dengan mask berlabel ({kelas}/daun_xxx.png)."""
+    rows, hilang = [], []
+    for kelas in KELAS_URUTAN:
+        d = os.path.join(mask_root, kelas)
+        if not os.path.isdir(d):
             continue
-        im = cv2.imread(item["path_citra"])
-        if im is None:
-            continue
-        res = analisis_daun_mangga(im, min_lesion_area=min_lesion_area)
-        sampel.append((res["rasio_kerusakan"], item["kelas_gt"]))
-
-    if not sampel:
-        return BEST_T_RINGAN, BEST_T_BERAT, 0.0
-
-    kandidat_r = np.arange(0.5, 8.5, 0.25)
-    kandidat_b = np.arange(4.0, 25.0, 0.5)
-    kelas_list = ["sehat", "gejala_ringan", "sakit_berat"]
-
-    best_f1 = -1.0
-    best_pair = (BEST_T_RINGAN, BEST_T_BERAT)
-
-    for tr in kandidat_r:
-        for tb in kandidat_b:
-            if tb <= tr + 1.0:
+        for f in sorted(os.listdir(d)):
+            if not f.lower().endswith(".png"):
                 continue
-            f1_per_kelas = []
-            for k in kelas_list:
-                tp = fp = fn = 0
-                for rasio, gt in sampel:
-                    pred = "sehat" if rasio < tr else ("gejala_ringan" if rasio < tb else "sakit_berat")
-                    if pred == k and gt == k:
-                        tp += 1
-                    elif pred == k and gt != k:
-                        fp += 1
-                    elif pred != k and gt == k:
-                        fn += 1
-                denom = 2 * tp + fp + fn
-                f1_per_kelas.append((2.0 * tp / denom) if denom > 0 else 0.0)
-            macro_f1 = float(np.mean(f1_per_kelas))
-            if macro_f1 > best_f1:
-                best_f1 = macro_f1
-                best_pair = (round(float(tr), 4), round(float(tb), 4))
+            stem = os.path.splitext(f)[0]
+            img_path = next(
+                (
+                    os.path.join(img_dir, stem + e)
+                    for e in (".jpg", ".jpeg", ".png", ".JPG", ".JPEG", ".PNG")
+                    if os.path.exists(os.path.join(img_dir, stem + e))
+                ),
+                None,
+            )
+            if img_path is None:
+                hilang.append(stem)
+                continue
+            rows.append({"stem": stem, "img_path": img_path, "mask_path": os.path.join(d, f), "ground_truth": kelas})
+    return rows, hilang
 
-    return best_pair[0], best_pair[1], round(best_f1, 4)
+
+def iou_dice(pred, gt):
+    p, g = pred > 0, gt > 0
+    inter = np.logical_and(p, g).sum()
+    union = np.logical_or(p, g).sum()
+    den = p.sum() + g.sum()
+    return (float(inter / union) if union else 0.0), (float(2 * inter / den) if den else 0.0)
