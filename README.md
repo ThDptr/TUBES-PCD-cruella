@@ -1,142 +1,86 @@
-# Deteksi Kondisi Daun Mangga (HSV + Morfologi + Region Labeling)
+# Deteksi Kondisi Daun Mangga (Classical Digital Image Processing)
 
-Aplikasi **Pengolahan Citra Digital (PCD)** untuk mendeteksi, mensegmentasi, dan mengklasifikasikan tingkat keparahan gejala penyakit pada citra daun mangga berlatar kertas HVS putih, dilengkapi antarmuka web interaktif berbasis **Streamlit** serta validasi kuantitatif terhadap anotasi poligon **Roboflow**.
+Sistem deteksi tingkat keparahan kondisi visual daun mangga (**Sehat**, **Gejala Ringan**, dan **Sakit Berat**) berbasis **pengolahan citra digital klasik** (tanpa *deep learning* seperti CNN atau YOLO) menggunakan aplikasi web interaktif **Streamlit**.
 
-> **Kelompok 6 (Cruella)**  
-> Tugas Besar Pengolahan Citra Digital (`IF25-40410`) — Program Studi Teknik Informatika, Institut Teknologi Sumatera (ITERA)
+**Mata Kuliah:** Pengolahan Citra Digital (IF25-40410) · Kelas RA  
+**Dosen Pengampu:** Andika Setiawan, S.Kom., M.Cs.  
+**Program Studi:** Teknik Informatika, Institut Teknologi Sumatera (ITERA) — 2026
 
----
+## Anggota Kelompok 6 (Cruella)
 
-## Ringkasan Proyek
+| No | NIM | Nama | Peran |
+| :--- | :--- | :--- | :--- |
+| 1 | 123140043 | Tengku Hafid Diraputra | Project Lead |
+| 2 | 123140010 | Margaretta Angela Manullang | Data Engineer & Annotator |
+| 3 | 123140041 | Aprililianti | Computer Vision Engineer |
+| 4 | 123140056 | Vebri Yanti | Evaluation & QA Analyst |
+| 5 | 123140121 | Fanisa Aulia Safitri | Application Engineer |
 
-Sistem ini mengevaluasi kondisi kesehatan daun mangga menggunakan pendekatan *classical computer vision* tanpa pelatihan model *deep learning*. Pipeline memisahkan objek daun dari latar kertas HVS putih, mengisolasi jaringan **klorosis** (menguning) dan **nekrosis** (cokelat/kemerahan dan hitam/gelap), menghitung luas serta jumlah region bercak melalui **Connected Component Analysis (CCA)**, lalu mengklasifikasikan kondisi daun ke dalam tiga kelas:
+## Kriteria Pelabelan Kondisi Daun
 
-- **Sehat** (`rasio_kerusakan < 2.50%`)
-- **Gejala Ringan** (`2.50% <= rasio_kerusakan < 9.00%`)
-- **Sakit Berat** (`rasio_kerusakan >= 9.00%`)
+Klasifikasi dan pelabelan manual dataset primer mengacu pada tiga kategori berikut:
 
----
+| Kelas | Kriteria Visual | Batas Area Cacat |
+| :--- | :--- | :---: |
+| **sehat** | Permukaan hijau segar merata, bentuk helai daun utuh, dan bebas bercak maupun jamur. | `< 2%` |
+| **gejala_ringan** | Masih didominasi warna hijau, namun terdapat bintik putih/kuning/cokelat kecil, embun jelaga tipis, atau sobekan terbatas di sebagian kecil daun. | `± 2% – 20%` |
+| **sakit_berat** | Pigmen hijau hilang sebagian besar hingga menyeluruh, tertutup lapisan embun jelaga hitam pekat, bercak nekrosis cokelat meluas, atau menguning/mengering parah. | `> 20%` |
 
-## Fitur Utama
+## Alur Metode (*Classical Computer Vision*)
 
-1. **Eksplorasi Tahap demi Tahap (`app.py`)**
-   - **Ringkasan Eksekutif**: Menampilkan metrik status prediksi, perbandingan *Ground Truth* Roboflow, rasio kerusakan daun (%), jumlah region bercak, serta 4 visualisasi utama (citra input `512×512`, *mask* daun, *mask* gejala, dan *overlay* deteksi).
-   - **Tab 1 — CIELAB CLAHE & HSV**: Visualisasi kanal `L` sebelum/sesudah CLAHE, rekonstruksi CIELAB → RGB, *Gaussian Blur*, peta spektrum *Hue*, dan dekomposisi kanal `H`, `S`, `V` beserta rata-rata HSV area daun.
-   - **Tab 2 — Thresholding & Morfologi Daun**: Tahapan pembentukan *mask* daun (`mask_leaf_raw` → *Closing* → *Opening* → CCA + *Fill Holes*) beserta statistik piksel daun, sehat, dan gejala.
-   - **Tab 3 — Klorosis, Nekrosis & CCA**: Pemisahan jaringan hijau sehat, klorosis, nekrosis cokelat/hitam, pelabelan region bercak bernomor (`#1, #2, ...`), kontur daun & gejala, serta tabel rincian luas, proporsi, *bounding box*, dan *centroid* tiap region.
-   - **Tab 4 — Validasi Mask Roboflow (IoU & Dice)**: Perhitungan *Intersection over Union* (IoU) dan *Dice Coefficient* untuk segmentasi daun maupun gejala, rasio kerusakan sistem vs. poligon Roboflow, dan peta komparasi TP/FP/FN.
-   - **Tab 5 — Evaluasi Batch 60 Citra**: Menjalankan pipeline pada seluruh `Dataset_Final` secara sekaligus menggunakan parameter sidebar aktif dan menampilkan rekap akurasi, rata-rata IoU, serta Dice.
-2. **Kalibrasi Interaktif di Sidebar**
-   - Slider batas ambang **Sehat → Gejala Ringan** (`0.10%–10.00%`, default `2.50%`).
-   - Slider batas ambang **Gejala Ringan → Sakit Berat** (`5.00%–60.00%`, default `9.00%`).
-   - Slider **Luas Minimum Region Bercak** (`5–150 px`, default `35 px`).
-3. **Dua Mode Input Citra**
-   - Memilih langsung dari **60 citra** pada `Dataset_Final` (dengan filter kelas *Ground Truth*).
-   - Mengunggah citra baru berformat `.jpg`, `.jpeg`, `.png`, `.bmp`, atau `.webp`.
+1. **Pra-pemrosesan Citra:** Menyeragamkan ukuran citra (`512 px`), menerapkan **CIELAB CLAHE** (`clipLimit=2.0`, grid `8×8`) + *Gaussian Blur* `5×5` untuk isolasi daun dari bayangan kertas HVS, serta *Gaussian Blur* `3×3` pada citra asli untuk ekstraksi gejala agar warna hijau tua sehat tidak tergelapkan.
+2. **Segmentasi HSV & CIELAB:** Memisahkan objek daun dari latar kertas HVS putih, lalu mendeteksi gejala di dalam interior daun:
+   - **Klorosis (Menguning):** Ambang *Hue* relatif terhadap median daun dan kanal `a*` CIELAB.
+   - **Nekrosis Cokelat & Embun Jelaga (Hitam):** Ambang HSV adaptif terhadap persentil ke-75 daun dan *Excess Green Index* (`2G - R - B`).
+   - **Bercak Putih (Jamur Tepung) & Bercak Lokal:** Deteksi saturasi rendah relatif dan *Morphological Top-Hat* pada kanal `a*` CIELAB.
+3. **Morphological Filtering:** Operasi *Closing* dan *Opening* elips untuk merapikan masker daun dan menyambungkan bercak gejala.
+4. **Region Labeling (`connectedComponentsWithStats`, 8-connectivity):** Memilih komponen daun terbesar, membuang *noise* kecil (`< 8 px`), dan memberi nomor label (`#1`, `#2`, dst.) pada tiap bercak.
+5. **Klasifikasi Berbasis Aturan:** Membandingkan persentase luas area gejala terhadap luas interior daun dengan batas **`T1 = 2,0%`** (`sehat` → `gejala_ringan`) dan **`T2 = 20,0%`** (`gejala_ringan` → `sakit_berat`).
 
----
+## Dataset Primer
 
-## Arsitektur Pipeline (`pipeline.py`)
+Dataset primer terdiri atas **60 foto daun mangga dewasa** di atas latar kertas HVS putih beserta *ground truth* poligon dari Roboflow:
+- `Dataset_Final/` — 60 citra asli (`daun_001.jpg` – `daun_060.jpg`)
+- `Dataset_primer_labeled/` — Masker poligon Roboflow per kelas: `sehat` (21), `gejala_ringan` (20), dan `sakit_berat` (19)
 
-Pipeline utama diimplementasikan dalam fungsi `analisis_daun_mangga()` melalui 6 tahap berurutan:
+## Ringkasan Hasil Evaluasi (60 Citra, `T1 = 2,0%`, `T2 = 20,0%`)
 
-| Tahap | Proses | Metode & Parameter |
-| :--- | :--- | :--- |
-| **1. Pra-pemrosesan** | Standarisasi ukuran & normalisasi pencahayaan | Resize ke `512×512` (`INTER_AREA`), konversi BGR → CIELAB, CLAHE pada kanal `L` (`clipLimit=2.0`, `tileGridSize=(8, 8)`), lalu `GaussianBlur(5×5)` |
-| **2. Ruang Warna HSV** | Dekomposisi warna | Konversi BGR → HSV (`H: 0–179`, `S: 0–255`, `V: 0–255`) untuk memisahkan warna dari intensitas cahaya |
-| **3. Segmentasi Daun** | Pemisahan daun dari latar HVS putih | Threshold awal `(S >= 38) \| ((V < 65) & (S >= 15))`, *Morphological Closing* elips `7×7`, *Morphological Opening* elips `3×3`, seleksi komponen terbesar (`8-connectivity`), dan pengisian lubang kontur |
-| **4. Segmentasi Gejala** | Ekstraksi bercak di dalam `mask_leaf_final` | Mengecualikan hijau sehat (`33 <= H <= 88`, `S >= 45`, `V >= 32`); mengekstrak **Klorosis** (`14 <= H <= 31`, `S >= 50`, `V >= 70`), **Nekrosis Cokelat/Merah** (`(H <= 20) \| (H >= 165)`, `S >= 45`, `25 <= V <= 165`), dan **Nekrosis Hitam/Gelap** (`V < 60` di luar hijau sehat); dibersihkan dengan *Opening* `3×3` |
-| **5. Region Labeling (CCA)** | Pelabelan & penyaringan bercak | `connectedComponentsWithStats(..., connectivity=8)`, memfilter komponen dengan luas `< min_lesion_area` (default `35 px`), mencatat `luas_px`, `persen_daun`, `bbox`, dan `centroid` |
-| **6. Metrik & Validasi** | Klasifikasi & evaluasi *Ground Truth* | Rasio kerusakan `(luas_gejala / luas_daun) × 100%`, klasifikasi 3 kelas, serta perhitungan **IoU** dan **Dice** terhadap masker poligon Roboflow (`ekstrak_mask_roboflow` & `hitung_iou_dice`) |
+| Metrik Evaluasi | Nilai |
+| :--- | :---: |
+| **Mean IoU Segmentasi Daun** | **0,9247** |
+| **Mean Dice Segmentasi Daun** | **0,9604** |
+| **Akurasi Klasifikasi (60 Citra)** | **56,67%** |
+| **Macro-F1 Score** | **0,5496** |
+| **Kecepatan Rata-rata** | **43,5 ms / citra** |
 
-Selain itu, `pipeline.py` menyediakan fungsi `kalibrasi_otomatis_dataset()` untuk mencari pasangan ambang `(t_ringan, t_berat)` dengan nilai *Macro-F1* tertinggi menggunakan *grid search* (`t_ringan`: `0.5–8.25` step `0.25`, `t_berat`: `4.0–24.5` step `0.5`).
-
----
-
-## Struktur Repositori
+## Struktur Proyek
 
 ```text
-TUBES-PCD-cruella/
-├── .devcontainer/
-│   └── devcontainer.json       # Konfigurasi Dev Container / Codespaces (Python 3.11 + port 8501)
-├── Dataset_Final/              # 60 citra uji primer daun mangga (daun_001.jpg .. daun_060.jpg)
-├── Dataset_primer_labeled/     # Masker ground truth anotasi poligon Roboflow (.png)
-│   ├── sehat/                  # 21 citra masker kelas Sehat
-│   ├── gejala_ringan/          # 20 citra masker kelas Gejala Ringan
-│   └── sakit_berat/            # 19 citra masker kelas Sakit Berat
-├── app.py                      # Aplikasi antarmuka web Streamlit (5 tab analisis & evaluasi)
-├── pipeline.py                 # Implementasi pipeline PCD, ekstraksi mask GT, metrik IoU/Dice, & kalibrasi
-├── requirements.txt            # Dependensi Python
-└── .gitignore                  # Pengecualian virtual environment, cache, dan secrets
+TUBES-PCD-cruella-main/
+├── app.py                     # Antarmuka aplikasi web Streamlit
+├── pipeline.py                # Modul inti pemrosesan citra, evaluasi, & klasifikasi
+├── requirements.txt           # Daftar pustaka Python yang diperlukan
+├── Dataset_Final/             # 60 foto daun mangga primer
+└── Dataset_primer_labeled/    # Masker ground truth Roboflow (sehat, gejala_ringan, sakit_berat)
 ```
 
----
+## Cara Menjalankan Aplikasi Secara Lokal
 
-## Dataset & Ground Truth
+1. Pastikan Python 3.9+ sudah terpasang, lalu instal pustaka yang dibutuhkan:
 
-- **`Dataset_Final/`**: Berisi **60 citra RGB** daun mangga (`daun_001.jpg` hingga `daun_060.jpg`) dengan latar belakang kertas HVS putih.
-- **`Dataset_primer_labeled/`**: Berisi **60 citra masker poligon Roboflow** berpasangan berdasarkan nama berkas (`stem`), terdiri atas:
-  - `sehat`: 21 citra
-  - `gejala_ringan`: 20 citra
-  - `sakit_berat`: 19 citra
-- Pada `ekstrak_mask_roboflow()`, piksel daun dipisahkan dari latar gelap (`R > 40 | G > 40 | B > 40`), sedangkan area poligon gejala diekstrak dari anotasi berwarna kuning/oranye (`R > 125 & G > 115 & B < 115`) dan merah (`R > 125 & G < 115 & B < 115`).
+   ```bash
+   pip install -r requirements.txt
+   ```
 
----
+2. Jalankan aplikasi Streamlit dari folder proyek:
 
-## Evaluasi Kuantitatif (Parameter Default)
+   ```bash
+   streamlit run app.py
+   ```
 
-Pengujian pipeline pada seluruh **60 citra** (`Dataset_Final` vs. `Dataset_primer_labeled`) dengan parameter default (`t_ringan = 2.50%`, `t_berat = 9.00%`, `min_lesion_area = 35 px`) menghasilkan metrik berikut:
+3. Gunakan tab **🔍 Cek Foto Daun** untuk menguji foto satuan (unggah berkas atau kamera), tab **📊 Uji Akurasi & Kalibrasi** untuk menguji 60 citra dataset primer beserta inspeksi visualnya, dan panel sidebar untuk mendemokan studi ablasi maupun mereset pengaturan ke nilai awal.
 
-| Metrik Evaluasi (60 Citra) | Nilai |
-| :--- | :---: |
-| **Rata-rata IoU Segmentasi Daun** | `0.9247` |
-| **Rata-rata Dice Segmentasi Daun** | `0.9604` |
-| **Rata-rata IoU Segmentasi Gejala** | `0.1583` |
-| **Rata-rata Dice Segmentasi Gejala** | `0.2158` |
-| **Akurasi Klasifikasi Keseluruhan** | `38.33%` |
+## Catatan & Batasan
 
-> Segmentasi objek daun dari latar kertas HVS sudah sangat akurat (`IoU 0.9247`, `Dice 0.9604`), sedangkan akurasi klasifikasi dan IoU gejala masih dipengaruhi oleh variasi pencahayaan dan rentang warna antarbercak serta dapat dieksplorasi ulang melalui slider parameter di aplikasi atau fungsi `kalibrasi_otomatis_dataset()`.
-
----
-
-## Cara Menjalankan
-
-### 1. Menjalankan Secara Lokal
-
-Pastikan Python (disarankan Python 3.11+) sudah terpasang, lalu jalankan perintah berikut di direktori proyek:
-
-```bash
-# 1. Clone repositori
-git clone https://github.com/ThDptr/TUBES-PCD-cruella.git
-cd TUBES-PCD-cruella
-
-# 2. Buat dan aktifkan virtual environment (opsional tapi disarankan)
-python -m venv .venv
-# Windows (PowerShell):
-.\.venv\Scripts\Activate.ps1
-# Linux / macOS:
-# source .venv/bin/activate
-
-# 3. Instal dependensi
-pip install -r requirements.txt
-
-# 4. Jalankan aplikasi Streamlit
-streamlit run app.py
-```
-
-Aplikasi akan tersedia secara lokal pada `http://localhost:8501`.
-
-### 2. Menggunakan GitHub Codespaces / Dev Container
-
-Repositori telah dilengkapi konfigurasi `.devcontainer/devcontainer.json` berbasis `mcr.microsoft.com/devcontainers/python:1-3.11-bookworm`. Saat dibuka di Codespaces atau VS Code Dev Containers, dependensi dari `requirements.txt` akan terinstal otomatis dan server Streamlit dijalankan pada port `8501`.
-
----
-
-## Dependensi
-
-Tercantum pada `requirements.txt`:
-
-- `streamlit>=1.35.0`
-- `opencv-python-headless>=4.9.0`
-- `numpy>=1.26.0`
-- `pandas>=2.0.0`
+- Sistem menilai **tingkat keparahan visual** daun berdasarkan persentase area cacat terhadap luas daun, bukan mendiagnosis nama patogen atau jenis penyakit spesifik.
+- Hasil paling optimal diperoleh pada foto **satu helai daun mangga dewasa** di atas latar **kertas HVS putih polos** dengan pencahayaan merata.
