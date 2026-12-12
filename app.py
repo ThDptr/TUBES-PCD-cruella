@@ -256,7 +256,8 @@ with tab_eval:
         for kls in KELAS_URUTAN:
             idxs = df[df["ground_truth"] == kls].index.to_numpy().copy()
             rng_split.shuffle(idxs)
-            df.loc[idxs[: len(idxs) // 2], "split"] = "Test"
+            n_test = int(np.ceil(len(idxs) / 2)) if kls == "sakit_berat" else len(idxs) // 2
+            df.loc[idxs[:n_test], "split"] = "Test"
         use_nek = opsi.ruang_warna == "HSV" and opsi.mode_gejala == "adaptif"
         df["prediksi"] = [
             klasifikasi(r, t1, t2, rasio_nekrosis=rn if use_nek else 0.0)
