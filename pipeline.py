@@ -305,7 +305,7 @@ def analisis_daun(img_bgr, opsi: Opsi = None, ukuran_tetap=None):
     for r in regions:
         r["persen_daun"] = round(r["luas_px"] / luas_int * 100.0, 3) if luas_daun else 0.0
 
-    skor_klasifikasi = rasio_sebaran if (opsi.ruang_warna == "HSV" and opsi.mode_gejala == "adaptif") else rasio
+    skor_klasifikasi = rasio_sebaran if (opsi.ruang_warna == "HSV" and opsi.mode_gejala == "adaptif" and opsi.gunakan_morfologi) else rasio
     if luas_daun == 0:
         kelas = "tidak_terdeteksi"
     else:
@@ -357,9 +357,11 @@ def analisis_daun(img_bgr, opsi: Opsi = None, ukuran_tetap=None):
 
 
 def klasifikasi(rasio, t_ringan=T_RINGAN_DEFAULT, t_berat=T_BERAT_DEFAULT, rasio_nekrosis=0.0):
+    if rasio_nekrosis >= T_NEKROSIS_BERAT:
+        return "sakit_berat"
     if rasio < t_ringan:
         return "sehat"
-    if rasio >= t_berat or rasio_nekrosis >= T_NEKROSIS_BERAT:
+    if rasio >= t_berat:
         return "sakit_berat"
     return "gejala_ringan"
 

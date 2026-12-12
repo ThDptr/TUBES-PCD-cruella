@@ -77,7 +77,7 @@ with st.sidebar:
     putih = st.toggle("Ikut Hitung Bercak Putih / Jamur Tepung", key="sb_putih", disabled=ruang.startswith("RGB"))
 
     is_adaptif = ruang.startswith("HSV") and mode.startswith("Otomatis")
-    label_metrik = "% Area Sebaran" if is_adaptif else "% Luas Bercak"
+    label_metrik = "% Area Sebaran Bercak" if is_adaptif else "% Luas Area Cacat"
     st.subheader(f"Batas Penentuan Kondisi ({label_metrik})")
     t1 = st.slider("Batas Sehat → Gejala Ringan", 0.5, 25.0, step=0.5, key="sb_t1")
     t2 = st.slider("Batas Gejala Ringan → Sakit Berat", 5.0, 60.0, step=0.5, key="sb_t2")
@@ -202,7 +202,7 @@ with tab_eval:
             img = cv2.imread(r["img_path"])
             res = analisis_daun(img, o, ukuran_tetap=(512, 512))
             iou, dice = iou_dice(res["tahap"]["mask_daun"], baca_gt_mask(r["mask_path"]))
-            skor = res["rasio_sebaran"] if (o.ruang_warna == "HSV" and o.mode_gejala == "adaptif") else res["rasio_gejala"]
+            skor = res["rasio_sebaran"] if (o.ruang_warna == "HSV" and o.mode_gejala == "adaptif" and o.gunakan_morfologi) else res["rasio_gejala"]
             out.append(
                 {
                     **{k: r[k] for k in ("stem", "ground_truth", "img_path", "mask_path")},
@@ -417,10 +417,10 @@ Aplikasi ini menilai kondisi daun mangga murni menggunakan aturan warna dan bent
    - Warna **cokelat atau hitam pekat** (bercak kering atau embun jelaga).
    - Warna **putih pucat** (jamur tepung) dan titik bercak kecil, sambil membuang garis tulang daun agar tidak salah dihitung.
 4. **Menghitung Sebaran & Memberi Nomor:** Tiap bercak diberi nomor (`#1`, `#2`, dst.), lalu dihitung seberapa luas sebarannya di seluruh daun.
-5. **Menentukan Kondisi:**
-   - **Sehat:** Sebaran bercak di bawah batas ringan (`< 12%`).
-   - **Gejala Ringan:** Sebaran bercak sedang (`12% – 28%`).
-   - **Sakit Berat:** Sebaran bercak luas (`≥ 28%`) atau area kering/hitamnya sudah mencapai `≥ 8%`.
+5. **Menentukan Kondisi (Zona Sebaran Morfologi):**
+   - **Sehat:** Area sebaran bercak `< 12%` (daun hijau bersih atau hanya sedikit pantulan/noise ringan).
+   - **Gejala Ringan:** Area sebaran bercak `12% – < 28%` (bercak putih/kuning/cokelat atau embun jelaga tipis di sebagian daun).
+   - **Sakit Berat:** Area sebaran bercak `>= 28%`, atau luas bercak nekrosis cokelat/hitam pekat `>= 8%`.
 
 **Tips Foto Terbaik:** Gunakan 1 helai daun mangga dewasa di atas kertas HVS putih polos dengan cahaya merata (tidak ada bayangan tajam).
 """
